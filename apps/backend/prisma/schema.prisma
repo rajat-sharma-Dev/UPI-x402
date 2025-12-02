@@ -1,0 +1,421 @@
+// This is your Prisma schema file,
+// learn more about it in the docs: https://pris.ly/d/prisma-schema
+
+generator client {
+  provider = "prisma-client-js"
+}
+
+datasource db {
+  provider = "postgresql"
+  url      = env("DATABASE_URL")
+}
+
+// ============================================
+// X402 PAYMENT RECORDS
+// ============================================
+
+model Payment {
+  id               String   @id @default(uuid())
+  paymentReference String   @unique // Unique payment ID (e.g., PAY_xxx)
+  x402Version      Int      @default(1)
+  
+  // Blockchain details
+  network          String   // 'base' or 'base-sepolia'
+  asset            String   // USDC contract address
+  amountUSDC       String   // In atomic units (6 decimals for USDC)
+  payTo            String   // Receiver wallet address
+  payer            String   // Buyer wallet address
+  
+  // x402 payload fields
+  resource         String   // API endpoint URL
+  deadline         BigInt   // Unix timestamp
+  nonce            String   // Unique nonce
+  signature        String   // EIP-712 signature
+  
+  // Transaction details (populated by onchain watcher)
+  transactionHash  String?  @unique
+  blockNumber      BigInt?
+  blockTimestamp   DateTime?
+  
+  // Status tracking
+  status           String   @default("PENDING") // PENDING, VERIFIED, SETTLED, FAILED, REVIEW
+  
+  // Timestamps
+  createdAt        DateTime @default(now())
+  updatedAt        DateTime @updatedAt
+  
+  // Relations
+  vaultEntry       VaultLedgerEntry?
+  auditLogs        AuditLog[]
+  
+  @@index([paymentReference])
+  @@index([payer])
+  @@index([transactionHash])
+  @@index([status])
+  @@index([createdAt])
+}
+
+// ============================================
+// VAULT & LEDGER
+// ============================================
+
+model VaultLedgerEntry {
+  id              String   @id @default(uuid())
+  paymentId       String   @unique
+  payment         Payment  @relation(fields: [paymentId], references: [id])
+  
+  // Payee information
+  payeeIdentifier String   // UPI ID, phone number, or wallet address
+  payeeName       String?
+  
+  // Amounts
+  amountINR       BigInt   // Amount in paisa (1 INR = 100 paisa)
+  amountUSDC      String   // Amount in USDC atomic units
+  exchangeRate    Decimal  @db.Decimal(18, 6) // USDC/INR rate at credit time
+  
+  // Settlement status
+  status          String   @default("PENDING") // PENDING, CREDITED, HEDGED, PAID_OUT, FAILED
+  
+  // PSP payout details
+  pspProvider     String?  // RAZORPAY, STRIPE
+  pspPayoutId     String?  // PSP's payout reference
+  pspFees         BigInt?  // PSP fees in paisa
+  
+  // Timestamps
+  creditedAt      DateTime?
+  hedgedAt        DateTime?
+  paidOutAt       DateTime?
+  createdAt       DateTime @default(now())
+  updatedAt       DateTime @updatedAt
+  
+  // Relations
+  hedgingRecords  HedgingRecord[]
+  
+  @@index([payeeIdentifier])
+  @@index([status])
+  @@index([createdAt])
+}
+
+// ============================================
+// HEDGING ENGINE (STUBBED FOR PHASE 2)
+// ============================================
+
+model HedgingRecord {
+  id                String   @id @default(uuid())
+  vaultEntryId      String
+  vaultEntry        VaultLedgerEntry @relation(fields: [vaultEntryId], references: [id])
+  
+  // Hedging details
+  venue             String   // AMM, CEX, OTC
+  amountUSDC        String   // USDC amount hedged (atomic units)
+  amountINR         BigInt   // INR received (in paisa)
+  effectiveRate     Decimal  @db.Decimal(18, 6)
+  slippageBps       Int      // Slippage in basis points
+  
+  // Transaction details
+  transactionHash   String?
+  executedAt        DateTime
+  
+  createdAt         DateTime @default(now())
+  
+  @@index([vaultEntryId])
+  @@index([venue])
+  @@index([executedAt])
+}
+
+// ============================================
+// QR CODE NORMALIZATION CACHE
+// ============================================
+
+model QRCodeCache {
+  id              String   @id @default(uuid())
+  qrDataHash      String   @unique // SHA-256 hash of raw QR data
+  
+  // Parsed QR details
+  qrType          String   // UPI, PHONEPE, PAYTM, GPAY, BHIM, UNKNOWN
+  rawData         String   @db.Text
+  
+  // Normalized payee
+  payeeIdentifier String
+  payeeName       String?
+  amountINR       BigInt?  // In paisa (if amount embedded in QR)
+  
+  // Metadata
+  metadata        Json?
+  
+  // Cache TTL
+  expiresAt       DateTime
+  createdAt       DateTime @default(now())
+  
+  @@index([qrDataHash])
+  @@index([expiresAt])
+}
+
+// ============================================
+// KYC RECORDS (STUBBED)
+// ============================================
+
+model KYCRecord {
+  id              String   @id @default(uuid())
+  userId          String   @unique
+  walletAddress   String   @unique
+  
+  // KYC status
+  status          String   @default("NOT_STARTED") // NOT_STARTED, PENDING, APPROVED, REJECTED
+  kycProvider     String   @default("COINBASE")
+  kycReference    String?  // Provider's reference ID
+  
+  // Timestamps
+  submittedAt     DateTime?
+  approvedAt      DateTime?
+  rejectedAt      DateTime?
+  rejectionReason String?
+  
+  createdAt       DateTime @default(now())
+  updatedAt       DateTime @updatedAt
+  
+  @@index([walletAddress])
+  @@index([status])
+}
+
+// ============================================
+// KYT CHECKS (STUBBED)
+// ============================================
+
+model KYTCheck {
+  id              String   @id @default(uuid())
+  walletAddress   String
+  
+  // Risk assessment
+  riskLevel       String   // LOW, MEDIUM, HIGH, CRITICAL
+  flags           Json     // Array of risk flags
+  provider        String   // KYT provider name
+  
+  // Check details
+  checkedAt       DateTime @default(now())
+  
+  @@index([walletAddress])
+  @@index([riskLevel])
+  @@index([checkedAt])
+}
+
+// ============================================
+// AUDIT LOGS
+// ============================================
+
+model AuditLog {
+  id              String   @id @default(uuid())
+  eventType       String   // PAYMENT_INITIATED, PAYMENT_VERIFIED, etc.
+  
+  // Entity references
+  paymentId       String?
+  payment         Payment? @relation(fields: [paymentId], references: [id])
+  userId          String?
+  walletAddress   String?
+  
+  // Event metadata
+  metadata        Json
+  
+  createdAt       DateTime @default(now())
+  
+  @@index([eventType])
+  @@index([paymentId])
+  @@index([userId])
+  @@index([walletAddress])
+  @@index([createdAt])
+}
+
+// ============================================
+// LIQUIDITY PROVIDER BATCH SETTLEMENT
+// ============================================
+
+model UsdcBatch {
+  id                String   @id @default(uuid())
+  
+  // Batch status
+  status            String   @default("ACCUMULATING") // ACCUMULATING, QUOTED, CONVERTING, SETTLED, FAILED
+  
+  // USDC accumulation
+  totalUsdcAtomic   BigInt   // Total USDC in batch (atomic units, 6 decimals)
+  paymentIds        String[] // Array of Payment IDs in this batch
+  paymentCount      Int      @default(0)
+  
+  // Quote selection
+  selectedLpId      String?  // Selected LP adapter ID
+  quotedRate        Decimal? @db.Decimal(18, 6) // INR per USDC
+  quotedAmountInr   BigInt?  // Expected INR (in paisa)
+  quotedAt          DateTime?
+  quoteExpiresAt    DateTime?
+  
+  // Conversion tracking
+  lpOrderId         String?  // LP's conversion order reference
+  actualAmountInr   BigInt?  // Actual INR received (after settlement)
+  feesPaisa         BigInt?  // LP fees in paisa
+  
+  // Timestamps
+  createdAt         DateTime @default(now())
+  updatedAt         DateTime @updatedAt
+  convertedAt       DateTime?
+  settledAt         DateTime?
+  
+  // Relations
+  quotes            LpQuote[]
+  settlement        Settlement?
+  
+  @@index([status])
+  @@index([createdAt])
+  @@index([settledAt])
+}
+
+model LpQuote {
+  id              String   @id @default(uuid())
+  batchId         String
+  batch           UsdcBatch @relation(fields: [batchId], references: [id], onDelete: Cascade)
+  
+  // LP details
+  lpProvider      String   // "OTC_DESK_1", "OTC_DESK_2", "BINANCE_P2P", etc.
+  lpName          String?  // Human-readable name
+  
+  // Quote details
+  rateInrPerUsdc  Decimal  @db.Decimal(18, 6) // How many INR per 1 USDC
+  estimatedInr    BigInt   // Total INR expected (in paisa)
+  feesPaisa       BigInt   // LP fees in paisa
+  
+  // Quote validity
+  validUntil      DateTime
+  isSelected      Boolean  @default(false)
+  
+  // Quote metadata
+  metadata        Json?    // Additional LP quote data
+  
+  createdAt       DateTime @default(now())
+  
+  @@index([batchId])
+  @@index([lpProvider])
+  @@index([validUntil])
+}
+
+model Settlement {
+  id              String   @id @default(uuid())
+  batchId         String   @unique
+  batch           UsdcBatch @relation(fields: [batchId], references: [id], onDelete: Cascade)
+  
+  // LP details
+  lpProvider      String
+  lpOrderId       String   // LP's tracking/order ID
+  
+  // Settlement status
+  status          String   @default("PENDING") // PENDING, USD_RECEIVED, INR_CONVERTING, INR_CREDITED, FAILED
+  
+  // Offshore conversion (USDC → USD)
+  usdcSent        BigInt   // USDC sent to LP (atomic units)
+  usdReceived     Decimal? @db.Decimal(18, 2) // USD received by LP
+  usdcToUsdRate   Decimal? @db.Decimal(18, 6) // USDC/USD rate
+  
+  // INR conversion (USD → INR)
+  expectedInr     BigInt   // Expected INR (in paisa)
+  actualInr       BigInt?  // Actual INR credited (in paisa)
+  usdToInrRate    Decimal? @db.Decimal(18, 6) // USD/INR rate
+  
+  // Bank settlement
+  bankReference   String?  // Bank transaction reference number
+  bankCreditedAt  DateTime?
+  
+  // Error tracking
+  errorCode       String?
+  errorMessage    String?
+  
+  // Timestamps
+  createdAt       DateTime @default(now())
+  updatedAt       DateTime @updatedAt
+  completedAt     DateTime?
+  
+  @@index([lpOrderId])
+  @@index([status])
+  @@index([bankCreditedAt])
+}
+
+// ============================================
+// VAULT HEALTH METRICS (for dynamic vault management)
+// ============================================
+
+model VaultHealthSnapshot {
+  id                    String   @id @default(uuid())
+  
+  // Vault balances
+  totalInrBalance       BigInt   // Total INR in vault (in paisa)
+  pendingPayouts        BigInt   // INR reserved for pending payouts (in paisa)
+  availableInr          BigInt   // Available for new payouts (in paisa)
+  
+  // Health metrics
+  healthFactor          Decimal  @db.Decimal(10, 4) // 0-100 score
+  utilizationRate       Decimal  @db.Decimal(5, 2)  // Percentage
+  
+  // Thresholds
+  minRequiredBalance    BigInt   // Minimum INR to maintain
+  optimalBalance        BigInt   // Target INR balance
+  
+  // Batch trigger status
+  shouldTriggerBatch    Boolean  @default(false)
+  batchTriggerReason    String?  // "LOW_BALANCE", "OPTIMAL_RATE", "SCHEDULED"
+  
+  // Snapshot metadata
+  snapshotAt            DateTime @default(now())
+  
+  @@index([snapshotAt])
+}
+
+// ============================================
+// RECONCILIATION REPORTS
+// ============================================
+
+model ReconciliationReport {
+  id                    String   @id @default(uuid())
+  
+  // Report period
+  periodStart           DateTime
+  periodEnd             DateTime
+  
+  // Aggregated metrics
+  totalPaymentsReceived Int
+  totalUSDCReceived     String   // In atomic units
+  totalINRCredited      BigInt   // In paisa
+  totalINRPaidOut       BigInt   // In paisa
+  
+  // Discrepancies
+  discrepancies         Json     // Array of discrepancy objects
+  
+  // Report metadata
+  generatedAt           DateTime @default(now())
+  generatedBy           String?  // Admin user ID
+  
+  @@index([periodStart, periodEnd])
+  @@index([generatedAt])
+}
+
+// ============================================
+// WEBHOOK EVENTS (PSP, etc.)
+// ============================================
+
+model WebhookEvent {
+  id              String   @id @default(uuid())
+  provider        String   // RAZORPAY, STRIPE, etc.
+  eventType       String   // payout.processed, payout.failed, etc.
+  
+  // Webhook payload
+  payloadHash     String   @unique // SHA-256 hash for idempotency
+  rawPayload      Json
+  signature       String?
+  
+  // Processing status
+  processed       Boolean  @default(false)
+  processedAt     DateTime?
+  processingError String?
+  
+  receivedAt      DateTime @default(now())
+  
+  @@index([provider])
+  @@index([eventType])
+  @@index([processed])
+  @@index([receivedAt])
+}
